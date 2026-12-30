@@ -1,23 +1,5 @@
 import { Workbook, Worksheet } from 'exceljs';
-
-/**
- * Regular expression to match cell references in templates
- * Matches patterns like:
- * - <SheetName>!A1
- * - <SheetName>!A1:A10
- * - <SheetName>!A1:
- */
-const CELL_REFERENCE_REGEX = /<([^>]+)>!([A-Z]+\d+)(?::([A-Z]+\d+)?)?/g;
-
-/**
- * Interface for parsed cell reference
- */
-interface CellReference {
-  sheetName: string;
-  startCell: string;
-  endCell?: string;
-  isOpenRange: boolean;
-}
+import { CellReference, Token, parseTemplate, referencesIn } from './SqlTemplate';
 
 /**
  * Interface for a range of cells
@@ -30,170 +12,214 @@ interface CellRange {
   isOpenRange: boolean;
 }
 
+/** Looks up the cell value for a reference */
+type ReadCell = (ref: CellReference) => any;
+
+/**
+ * A SQL statement with its values kept separate
+ */
+export interface ParameterizedQuery {
+  sql: string;
+  values: any[];
+}
+
+export interface ParameterizedSqlOptions {
+  /**
+   * Writes the placeholder for a value, given its position starting at 1.
+   * Defaults to PostgreSQL's $1, $2. Use () => '?' for MySQL and SQLite.
+   */
+  placeholder?: (position: number) => string;
+}
+
 /**
  * Converts Excel workbook and SQL templates to SQL queries
- * 
+ *
+ * Values are escaped with standard SQL quoting. MySQL also treats a backslash as
+ * an escape by default, so use workbookToParameterizedSql there.
+ *
  * @param workbook - The Excel workbook
  * @param templates - Array of SQL template strings with cell references
  * @returns Array of generated SQL queries
  */
 export function workbookToSql(workbook: Workbook, templates: string[]): string[] {
-  const results: string[] = [];
-  
-  // Process each template
-  for (const template of templates) {
-    // Extract all cell references from the template
-    const cellReferences = extractCellReferences(template);
-    
-    // If no cell references found, add the template as is
-    if (cellReferences.length === 0) {
-      results.push(template);
-      continue;
+  return expandTemplates(workbook, templates, renderInline);
+}
+
+/**
+ * Converts Excel workbook and SQL templates to SQL queries with placeholders,
+ * and the values to pass to the database driver alongside them
+ *
+ * @param workbook - The Excel workbook
+ * @param templates - Array of SQL template strings with cell references
+ * @param options - How to write placeholders
+ * @returns Array of queries, each with its values
+ */
+export function workbookToParameterizedSql(
+  workbook: Workbook,
+  templates: string[],
+  options: ParameterizedSqlOptions = {}
+): ParameterizedQuery[] {
+  const placeholder = options.placeholder ?? (position => `$${position}`);
+  return expandTemplates(workbook, templates, (tokens, read) => renderParameterized(tokens, read, placeholder));
+}
+
+/**
+ * Renders each template once, or once per row if it contains an open range
+ */
+function expandTemplates<T>(
+  workbook: Workbook,
+  templates: string[],
+  render: (tokens: Token[], read: ReadCell) => T
+): T[] {
+  return templates.flatMap(template => {
+    const tokens = parseTemplate(template);
+    const references = referencesIn(tokens);
+
+    if (!references.some(ref => ref.isOpenRange)) {
+      return [render(tokens, ref => getCellValue(workbook, ref.sheetName, ref.startCell))];
     }
-    
-    // Check if the template contains any open ranges
-    const hasOpenRanges = cellReferences.some(ref => ref.isOpenRange);
-    
-    if (hasOpenRanges) {
-      // Process templates with open ranges (multiple SQL statements)
-      const rangeQueries = processRangeTemplate(workbook, template, cellReferences);
-      results.push(...rangeQueries);
+
+    const results: T[] = [];
+    const rowCount = countRows(workbook, references);
+    for (let rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+      results.push(render(tokens, ref => readRow(workbook, ref, rowIndex)));
+    }
+    return results;
+  });
+}
+
+/**
+ * Finds the length of the longest range
+ */
+function countRows(workbook: Workbook, references: CellReference[]): number {
+  let rowCount = 0;
+
+  for (const ref of references) {
+    const range = parseCellRange(ref);
+    if (range.isOpenRange) {
+      const sheet = workbook.getWorksheet(ref.sheetName);
+      if (sheet) {
+        rowCount = Math.max(rowCount, findLastRowInColumn(sheet, range.startCol) - range.startRow + 1);
+      }
+    } else if (range.endRow !== undefined) {
+      rowCount = Math.max(rowCount, range.endRow - range.startRow + 1);
+    }
+  }
+
+  return rowCount;
+}
+
+/**
+ * Reads the value of a reference for one row of the expansion
+ */
+function readRow(workbook: Workbook, ref: CellReference, rowIndex: number): any {
+  if (!ref.isOpenRange && !ref.endCell) {
+    return getCellValue(workbook, ref.sheetName, ref.startCell);
+  }
+
+  const range = parseCellRange(ref);
+  const row = range.startRow + rowIndex;
+  if (range.endRow !== undefined && row > range.endRow) {
+    throw new Error(`Range ${ref.source} is shorter than the other ranges in its template`);
+  }
+  return getCellValue(workbook, ref.sheetName, getCellId(range.startCol, row));
+}
+
+/**
+ * Writes a statement with its values escaped in place
+ */
+function renderInline(tokens: Token[], read: ReadCell): string {
+  let sql = '';
+
+  for (const token of tokens) {
+    if (token.kind === 'sql') {
+      sql += token.text;
+    } else if (token.kind === 'quoted') {
+      sql += renderQuoted(token, read);
     } else {
-      // Process templates with only single cell references (one SQL statement)
-      const singleQuery = processSingleCellTemplate(workbook, template, cellReferences);
-      results.push(singleQuery);
+      const value = formatBareValue(read(token.ref), token.ref);
+      // Keep a minus sign and a negative number from becoming a -- comment
+      sql += sql.endsWith('-') && value.startsWith('-') ? ` ${value}` : value;
     }
   }
-  
-  return results;
+
+  return sql;
 }
 
 /**
- * Extracts cell references from a template string
- * 
- * @param template - SQL template string
- * @returns Array of parsed cell references
+ * Writes a statement with placeholders, and collects its values
  */
-function extractCellReferences(template: string): CellReference[] {
-  const references: CellReference[] = [];
-  let match;
-  
-  // Reset regex to start from the beginning
-  CELL_REFERENCE_REGEX.lastIndex = 0;
-  
-  while ((match = CELL_REFERENCE_REGEX.exec(template)) !== null) {
-    const [, sheetName, startCell, endCell] = match;
-    const isOpenRange = match[0].endsWith(':');
-    
-    references.push({
-      sheetName,
-      startCell,
-      endCell: endCell || undefined,
-      isOpenRange
-    });
-  }
-  
-  return references;
+function renderParameterized(
+  tokens: Token[],
+  read: ReadCell,
+  placeholder: (position: number) => string
+): ParameterizedQuery {
+  const values: any[] = [];
+  const bind = (value: any) => {
+    values.push(value);
+    return placeholder(values.length);
+  };
+
+  const sql = tokens.map(token => {
+    if (token.kind === 'sql') return token.text;
+    if (token.kind === 'bare') return bind(bareParameter(read(token.ref)));
+
+    // An identifier can't be a parameter
+    if (token.quote !== "'") return renderQuoted(token, read);
+
+    if (token.prefix && token.prefix !== 'N') {
+      throw new Error(`Cell references are not supported inside ${token.prefix}'...' strings when using parameters`);
+    }
+    // The placeholder stands for the whole string, including any text around the reference
+    return bind(token.parts
+      .map(part => typeof part === 'string' ? part.replace(/''/g, "'") : toText(read(part)))
+      .join(''));
+  }).join('');
+
+  return { sql, values };
 }
 
 /**
- * Processes a template with only single cell references
- * 
- * @param workbook - The Excel workbook
- * @param template - SQL template string
- * @param cellReferences - Array of cell references
- * @returns Generated SQL query
+ * Writes a quoted string or identifier, escaping the values inside it
  */
-function processSingleCellTemplate(
-  workbook: Workbook,
-  template: string,
-  cellReferences: CellReference[]
-): string {
-  let result = template;
-  
-  // Replace each cell reference with its value
-  for (const ref of cellReferences) {
-    const value = getCellValue(workbook, ref.sheetName, ref.startCell);
-    const cellRef = `<${ref.sheetName}>!${ref.startCell}${ref.endCell ? `:${ref.endCell}` : ''}${ref.isOpenRange ? ':' : ''}`;
-    
-    // Replace the cell reference with its value
-    result = result.replace(cellRef, formatValueForSql(value));
-  }
-  
-  return result;
+function renderQuoted(token: Extract<Token, { kind: 'quoted' }>, read: ReadCell): string {
+  const { quote, prefix, parts } = token;
+  const content = parts.map(part => {
+    if (typeof part === 'string') return part;
+    const text = toText(read(part)).split(quote).join(quote + quote);
+    return prefix === 'E' ? text.replace(/\\/g, '\\\\') : text;
+  }).join('');
+  return prefix + quote + content + quote;
 }
 
 /**
- * Processes a template with range references
- * 
- * @param workbook - The Excel workbook
- * @param template - SQL template string
- * @param cellReferences - Array of cell references
- * @returns Array of generated SQL queries
+ * Formats a value for a reference that isn't inside quotes. Only numbers, booleans
+ * and empty cells can be written there safely.
  */
-function processRangeTemplate(
-  workbook: Workbook,
-  template: string,
-  cellReferences: CellReference[]
-): string[] {
-  const results: string[] = [];
-  
-  // Find all ranges and their lengths
-  const ranges: CellRange[] = [];
-  let maxRowCount = 0;
-  
-  for (const ref of cellReferences) {
-    if (ref.isOpenRange || ref.endCell) {
-      const range = parseCellRange(ref);
-      ranges.push(range);
-      
-      // Calculate the row count for this range
-      if (range.isOpenRange) {
-        const sheet = workbook.getWorksheet(ref.sheetName);
-        if (sheet) {
-          const lastRow = findLastRowInColumn(sheet, range.startCol);
-          range.endRow = lastRow;
-          maxRowCount = Math.max(maxRowCount, lastRow - range.startRow + 1);
-        }
-      } else if (range.endRow !== undefined) {
-        maxRowCount = Math.max(maxRowCount, range.endRow - range.startRow + 1);
-      }
-    }
-  }
-  
-  // Generate a query for each row in the range
-  for (let rowIndex = 0; rowIndex < maxRowCount; rowIndex++) {
-    let rowTemplate = template;
-    
-    // Replace each cell reference with its value for this row
-    for (const ref of cellReferences) {
-      const cellRef = `<${ref.sheetName}>!${ref.startCell}${ref.endCell ? `:${ref.endCell}` : ''}${ref.isOpenRange ? ':' : ''}`;
-      
-      if (ref.isOpenRange || ref.endCell) {
-        // Handle range references
-        const range = parseCellRange(ref);
-        const currentRow = range.startRow + rowIndex;
-        
-        // Skip if we're past the end of a closed range
-        if (range.endRow && currentRow > range.endRow) continue;
-        
-        // Get the cell at the current row in the range
-        const cellId = getCellId(range.startCol, currentRow);
-        const value = getCellValue(workbook, ref.sheetName, cellId);
-        
-        // Replace the range reference with the value from the current row
-        rowTemplate = rowTemplate.replace(cellRef, formatValueForSql(value));
-      } else {
-        // Handle single cell references
-        const value = getCellValue(workbook, ref.sheetName, ref.startCell);
-        rowTemplate = rowTemplate.replace(cellRef, formatValueForSql(value));
-      }
-    }
-    
-    results.push(rowTemplate);
-  }
-  
-  return results;
+function formatBareValue(value: any, ref: CellReference): string {
+  if (value === null || value === undefined) return 'NULL';
+
+  const text = toText(value);
+  if (text === '') return "''";
+  if (typeof value === 'boolean' || /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(text)) return text;
+
+  throw new Error(`${ref.source} is not quoted in its template, but the cell contains text: ${JSON.stringify(text)}`);
+}
+
+/**
+ * Keeps the types a driver understands, and turns anything else into text
+ */
+function bareParameter(value: any): any {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number' || typeof value === 'boolean' || value instanceof Date) return value;
+  return toText(value);
+}
+
+/**
+ * Converts a cell value to text
+ */
+function toText(value: any): string {
+  return value === null || value === undefined ? '' : String(value);
 }
 
 /**
@@ -305,20 +331,4 @@ function getCellValue(workbook: Workbook, sheetName: string, cellId: string): an
   if (!cell) return '';
   
   return cell.value;
-}
-
-/**
- * Converts a cell value to a string representation without any additional formatting
- * 
- * @param value - The cell value
- * @returns String representation of the cell value
- */
-function formatValueForSql(value: any): string {
-  if (value === null || value === undefined) {
-    return '';
-  }
-  
-  // Simply convert the value to a string without adding quotes or any formatting
-  // The template will handle all quoting and formatting
-  return String(value);
 }

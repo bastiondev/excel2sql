@@ -29,6 +29,28 @@ const sql = workbookToSql(workbook, [
 ]);
 ```
 
+Cell values are escaped with standard SQL quoting:
+
+* Inside quotes, any quote in the value is doubled, so `O'Brien` becomes `'O''Brien'`.
+* Outside quotes, only numbers, booleans and empty cells (`NULL`) are allowed. Text there throws an error, so quote references to text.
+
+MySQL also treats a backslash as an escape by default, which standard quoting doesn't cover. Use parameters there.
+
+### Workbook → SQL with parameters
+
+`workbookToParameterizedSql` takes the same templates and returns each statement separately from its values, for the database driver to combine:
+
+```typescript
+import { workbookToParameterizedSql } from 'excel2sql';
+
+const queries = workbookToParameterizedSql(workbook, [
+  "INSERT INTO table1 (col1, col2) VALUES ('<Sheet1>!A1:', <Sheet1>!B1:);"
+]);
+// [{ sql: "INSERT INTO table1 (col1, col2) VALUES ($1, $2);", values: ["O'Brien", 1] }, ...]
+```
+
+Placeholders are PostgreSQL's `$1`, `$2` by default. For MySQL and SQLite, pass `{ placeholder: () => '?' }`.
+
 ### SQL → Workbook
 
 Populate an Excel template with data from SQL queries:
